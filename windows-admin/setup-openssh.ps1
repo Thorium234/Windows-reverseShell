@@ -17,6 +17,8 @@
     listening port, the firewall rule and the sshd_config entries.
 
     Use -SelfCheck to run only the checks. It changes nothing on the machine.
+    It also runs in a normal PowerShell window. A check that needs
+    administrator rights shows SKIP and a short message.
 
 .PARAMETER SelfCheck
     Run the checks only. Print PASS or FAIL for each part and change nothing.
@@ -57,7 +59,11 @@ $ErrorActionPreference = 'Stop'
 # --- 0. Check that we are elevated -----------------------------------------
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+$isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# -SelfCheck also runs in a normal window. A check that needs administrator
+# rights shows SKIP, so the window never stops with an error.
+if (-not $isElevated -and -not $SelfCheck) {
     throw "This script must run as Administrator. Open PowerShell with 'Run as Administrator'."
 }
 
@@ -79,6 +85,10 @@ $writeRights = [System.Security.AccessControl.FileSystemRights](
     [System.Security.AccessControl.FileSystemRights]::TakeOwnership)
 
 $script:checkFailed = 0
+$script:checkSkipped = 0
+
+# Short text for a check that this window cannot run.
+$adminOnly = 'Needs an elevated window.'
 
 function Set-SshdOption {
     param([string]$Name, [string]$Value)
@@ -104,11 +114,16 @@ function Set-SshdOption {
 }
 
 function Get-SshdOption {
-    param([string]$Name)
+    param([string]$Name, [string[]]$Lines)
 
-    if (-not (Test-Path $sshdConfig)) { return @() }
+    # The caller can pass the lines that it already read. The self-check then
+    # reads the file only one time.
+    if ($null -eq $Lines) {
+        if (-not (Test-Path $sshdConfig)) { return @() }
+        $Lines = @(Get-Content -Path $sshdConfig)
+    }
     $pattern = '^\s*' + [regex]::Escape($Name) + '\s+(\S+)'
-    $values = foreach ($line in Get-Content -Path $sshdConfig) {
+    $values = foreach ($line in $Lines) {
         if ($line -match $pattern) { $Matches[1] }
     }
     @($values)
@@ -273,14 +288,37 @@ function Test-KeyFileAcl {
     }
 }
 
+function Test-IsOwnProfilePath {
+    param([string]$Path)
+
+    # A normal window can tell "missing" from "no access" only in the profile
+    # folder of the user who runs the script.
+    try {
+        $profileDir = [Environment]::GetFolderPath('UserProfile')
+        if (-not $profileDir) { return $false }
+        $prefix = $profileDir.TrimEnd('\') + '\'
+        return ([System.IO.Path]::GetFullPath($Path)).StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+    catch {
+        return $false
+    }
+}
+
 function Add-CheckResult {
     param(
         [string]$Name,
         [bool]$Pass,
         [string]$Detail,
-        [string]$Fix
+        [string]$Fix,
+        [switch]$Skip
     )
 
+    if ($Skip) {
+        $script:checkSkipped = $script:checkSkipped + 1
+        Write-Host ("  SKIP  " + $Name) -ForegroundColor Yellow
+        if ($Detail) { Write-Host ("        " + $Detail) }
+        return
+    }
     if ($Pass) {
         Write-Host ("  PASS  " + $Name) -ForegroundColor Green
     }
@@ -302,27 +340,33 @@ function Invoke-SelfCheck {
     )
 
     $script:checkFailed = 0
+    $script:checkSkipped = 0
     Write-Host ""
     Write-Host "=== Self-check: OpenSSH Server on $env:COMPUTERNAME ==="
     Write-Host ""
 
     # --- Feature ----------------------------------------------------------
-    try {
-        $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction Stop |
-            Select-Object -First 1
-        if ($capability -and $capability.State -eq 'Installed') {
-            Add-CheckResult -Name 'OpenSSH Server feature is installed' -Pass $true -Detail $capability.Name
-        }
-        else {
-            Add-CheckResult -Name 'OpenSSH Server feature is installed' -Pass $false `
-                -Detail 'The feature is not installed.' `
-                -Fix 'Run this script again without -SelfCheck.'
-        }
+    if (-not $isElevated) {
+        Add-CheckResult -Name 'OpenSSH Server feature is installed' -Skip -Detail $adminOnly
     }
-    catch {
-        Add-CheckResult -Name 'OpenSSH Server feature is installed' -Pass $false `
-            -Detail ("Could not read the feature state: " + $_.Exception.Message) `
-            -Fix 'Run this script in an elevated PowerShell window.'
+    else {
+        try {
+            $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction Stop |
+                Select-Object -First 1
+            if ($capability -and $capability.State -eq 'Installed') {
+                Add-CheckResult -Name 'OpenSSH Server feature is installed' -Pass $true -Detail $capability.Name
+            }
+            else {
+                Add-CheckResult -Name 'OpenSSH Server feature is installed' -Pass $false `
+                    -Detail 'The feature is not installed.' `
+                    -Fix 'Run this script again without -SelfCheck.'
+            }
+        }
+        catch {
+            Add-CheckResult -Name 'OpenSSH Server feature is installed' -Pass $false `
+                -Detail ("Could not read the feature state: " + $_.Exception.Message) `
+                -Fix 'Run this script in an elevated PowerShell window.'
+        }
     }
 
     # --- Service ----------------------------------------------------------
@@ -362,82 +406,109 @@ function Invoke-SelfCheck {
     }
 
     # --- Firewall rule ----------------------------------------------------
-    $rules = @(Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP*' -ErrorAction SilentlyContinue)
-    $goodRule = $null
-    $ruleDetails = New-Object System.Collections.ArrayList
-    foreach ($rule in $rules) {
-        $portFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule -ErrorAction SilentlyContinue
-        $localPorts = @($portFilter.LocalPort)
-        $protocol = [string]$portFilter.Protocol
-        [void]$ruleDetails.Add(("{0}: Enabled={1}, Direction={2}, Action={3}, Protocol={4}, Port={5}" -f `
-                    $rule.Name, [string]$rule.Enabled, [string]$rule.Direction, [string]$rule.Action, $protocol, ($localPorts -join ',')))
-        if ([string]$rule.Enabled -eq 'True' -and
-            [string]$rule.Direction -eq 'Inbound' -and
-            [string]$rule.Action -eq 'Allow' -and
-            $protocol -eq 'TCP' -and
-            ($localPorts -contains [string]$Port)) {
-            $goodRule = $rule
-        }
-    }
-    if ($null -ne $goodRule) {
-        Add-CheckResult -Name "Firewall allows TCP port $Port" -Pass $true -Detail $goodRule.Name
-    }
-    elseif ($rules.Count -eq 0) {
-        Add-CheckResult -Name "Firewall allows TCP port $Port" -Pass $false `
-            -Detail "No rule named OpenSSH-Server-In-TCP exists." `
-            -Fix 'Run this script again without -SelfCheck.'
+    if (-not $isElevated) {
+        Add-CheckResult -Name "Firewall allows TCP port $Port" -Skip -Detail $adminOnly
     }
     else {
-        Add-CheckResult -Name "Firewall allows TCP port $Port" -Pass $false `
-            -Detail (@($ruleDetails) -join ' | ') `
-            -Fix "New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $Port"
+        $rules = @(Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP*' -ErrorAction SilentlyContinue)
+        $goodRule = $null
+        $ruleDetails = New-Object System.Collections.ArrayList
+        foreach ($rule in $rules) {
+            $portFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule -ErrorAction SilentlyContinue
+            $localPorts = @($portFilter.LocalPort)
+            $protocol = [string]$portFilter.Protocol
+            [void]$ruleDetails.Add(("{0}: Enabled={1}, Direction={2}, Action={3}, Protocol={4}, Port={5}" -f `
+                        $rule.Name, [string]$rule.Enabled, [string]$rule.Direction, [string]$rule.Action, $protocol, ($localPorts -join ',')))
+            if ([string]$rule.Enabled -eq 'True' -and
+                [string]$rule.Direction -eq 'Inbound' -and
+                [string]$rule.Action -eq 'Allow' -and
+                $protocol -eq 'TCP' -and
+                ($localPorts -contains [string]$Port)) {
+                $goodRule = $rule
+            }
+        }
+        if ($null -ne $goodRule) {
+            Add-CheckResult -Name "Firewall allows TCP port $Port" -Pass $true -Detail $goodRule.Name
+        }
+        elseif ($rules.Count -eq 0) {
+            Add-CheckResult -Name "Firewall allows TCP port $Port" -Pass $false `
+                -Detail "No rule named OpenSSH-Server-In-TCP exists." `
+                -Fix 'Run this script again without -SelfCheck.'
+        }
+        else {
+            Add-CheckResult -Name "Firewall allows TCP port $Port" -Pass $false `
+                -Detail (@($ruleDetails) -join ' | ') `
+                -Fix "New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $Port"
+        }
     }
 
     # --- sshd_config ------------------------------------------------------
-    if (Test-Path $sshdConfig) {
+    $configLines = @()
+    $configReadable = $false
+    $configExists = Test-Path $sshdConfig
+    if ($configExists) {
+        try {
+            $configLines = @(Get-Content -Path $sshdConfig -ErrorAction Stop)
+            $configReadable = $true
+        }
+        catch {
+            $configReadable = $false
+        }
+    }
+
+    if ($configExists) {
         Add-CheckResult -Name 'sshd_config file exists' -Pass $true -Detail $sshdConfig
     }
-    else {
+    elseif ($isElevated) {
         Add-CheckResult -Name 'sshd_config file exists' -Pass $false `
             -Detail ("Missing: " + $sshdConfig) `
             -Fix 'Run this script again without -SelfCheck.'
     }
-
-    $sshdExe = Join-Path $env:WINDIR 'System32\OpenSSH\sshd.exe'
-    if (-not (Test-Path $sshdExe)) {
-        $command = Get-Command -Name sshd.exe -ErrorAction SilentlyContinue
-        if ($command) { $sshdExe = $command.Source }
+    else {
+        Add-CheckResult -Name 'sshd_config file exists' -Skip -Detail $adminOnly
     }
-    if (Test-Path $sshdExe) {
-        $output = & $sshdExe -t 2>&1
-        $syntaxOk = ($LASTEXITCODE -eq 0)
-        $syntaxDetail = $(if ($syntaxOk) { 'sshd -t accepted the file.' }
-            else { ((@($output | ForEach-Object { [string]$_ }) -join ' ').Trim()) })
-        Add-CheckResult -Name 'sshd_config syntax is valid' -Pass $syntaxOk -Detail $syntaxDetail `
-            -Fix 'Read the message above. The default file is C:\Windows\System32\OpenSSH\sshd_config_default.'
+
+    if (-not $isElevated) {
+        # sshd -t reads the host keys, and a normal window cannot read them.
+        Add-CheckResult -Name 'sshd_config syntax is valid' -Skip -Detail $adminOnly
     }
     else {
-        Add-CheckResult -Name 'sshd_config syntax is valid' -Pass $false `
-            -Detail 'sshd.exe was not found.' `
-            -Fix 'Run this script again without -SelfCheck.'
+        $sshdExe = Join-Path $env:WINDIR 'System32\OpenSSH\sshd.exe'
+        if (-not (Test-Path $sshdExe)) {
+            $command = Get-Command -Name sshd.exe -ErrorAction SilentlyContinue
+            if ($command) { $sshdExe = $command.Source }
+        }
+        if (Test-Path $sshdExe) {
+            $output = & $sshdExe -t 2>&1
+            $syntaxOk = ($LASTEXITCODE -eq 0)
+            $syntaxDetail = $(if ($syntaxOk) { 'sshd -t accepted the file.' }
+                else { ((@($output | ForEach-Object { [string]$_ }) -join ' ').Trim()) })
+            Add-CheckResult -Name 'sshd_config syntax is valid' -Pass $syntaxOk -Detail $syntaxDetail `
+                -Fix 'Read the message above. The default file is C:\Windows\System32\OpenSSH\sshd_config_default.'
+        }
+        else {
+            Add-CheckResult -Name 'sshd_config syntax is valid' -Pass $false `
+                -Detail 'sshd.exe was not found.' `
+                -Fix 'Run this script again without -SelfCheck.'
+        }
     }
 
-    if (Test-Path $sshdConfig) {
-        $portValues = @(Get-SshdOption -Name 'Port' | ForEach-Object { $_.Trim('"') })
+    if ($configReadable) {
+        $portValues = @(Get-SshdOption -Name 'Port' -Lines $configLines | ForEach-Object { $_.Trim('"') })
         if ($portValues.Count -eq 0) { $portValues = @('22') }
         Add-CheckResult -Name "sshd_config listens on port $Port" `
             -Pass ($portValues -contains [string]$Port) `
             -Detail ("Active Port lines: " + ($portValues -join ', ') + ".") `
             -Fix "Add the line 'Port $Port' to $sshdConfig, then run: Restart-Service sshd"
 
-        $pubkeyLines = @(Get-SshdOption -Name 'PubkeyAuthentication')
+        $pubkeyLines = @(Get-SshdOption -Name 'PubkeyAuthentication' -Lines $configLines)
         $pubkeyValue = $(if ($pubkeyLines.Count -eq 0) { 'yes' } else { $pubkeyLines[-1] })
         Add-CheckResult -Name 'sshd_config allows key login' `
             -Pass ($pubkeyValue -eq 'yes') `
             -Detail ("PubkeyAuthentication: " + $pubkeyValue + ".") `
             -Fix "Set 'PubkeyAuthentication yes' in $sshdConfig, then run: Restart-Service sshd"
 
-        $passwordLines = @(Get-SshdOption -Name 'PasswordAuthentication')
+        $passwordLines = @(Get-SshdOption -Name 'PasswordAuthentication' -Lines $configLines)
         $passwordValue = $(if ($passwordLines.Count -eq 0) { 'yes' } else { $passwordLines[-1] })
         if ($DisablePasswordAuth) {
             Add-CheckResult -Name 'sshd_config blocks password login' `
@@ -448,6 +519,16 @@ function Invoke-SelfCheck {
         else {
             Add-CheckResult -Name 'sshd_config password login setting' -Pass $true `
                 -Detail ("PasswordAuthentication: " + $passwordValue + ". Password login is on.")
+        }
+    }
+    else {
+        Add-CheckResult -Name "sshd_config listens on port $Port" -Skip -Detail $adminOnly
+        Add-CheckResult -Name 'sshd_config allows key login' -Skip -Detail $adminOnly
+        if ($DisablePasswordAuth) {
+            Add-CheckResult -Name 'sshd_config blocks password login' -Skip -Detail $adminOnly
+        }
+        else {
+            Add-CheckResult -Name 'sshd_config password login setting' -Skip -Detail $adminOnly
         }
     }
 
@@ -466,67 +547,102 @@ function Invoke-SelfCheck {
         Add-CheckResult -Name "Account $User" -Pass $true `
             -Detail ("SID: " + $target.Sid + ". Administrators group: " + $target.IsAdmin + ".")
 
-        if ($target.IsAdmin) {
-            $matchLines = @(Get-Content -Path $sshdConfig -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match '^\s*Match\s+Group\s+administrators' })
-            $adminKeyLines = @(Get-Content -Path $sshdConfig -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match '^\s*AuthorizedKeysFile' -and $_ -match 'administrators_authorized_keys' })
+        if ($target.IsAdmin -and $configReadable) {
+            $matchLines = @($configLines | Where-Object { $_ -match '^\s*Match\s+Group\s+administrators' })
+            $adminKeyLines = @($configLines | Where-Object { $_ -match '^\s*AuthorizedKeysFile' -and $_ -match 'administrators_authorized_keys' })
             Add-CheckResult -Name 'sshd_config uses administrators_authorized_keys' `
                 -Pass (($matchLines.Count -gt 0) -and ($adminKeyLines.Count -gt 0)) `
                 -Detail ("'Match Group administrators' lines: {0}. 'AuthorizedKeysFile ... administrators_authorized_keys' lines: {1}." -f $matchLines.Count, $adminKeyLines.Count) `
                 -Fix 'Copy C:\Windows\System32\OpenSSH\sshd_config_default to sshd_config, then run: Restart-Service sshd'
         }
+        elseif ($target.IsAdmin) {
+            Add-CheckResult -Name 'sshd_config uses administrators_authorized_keys' -Skip -Detail $adminOnly
+        }
 
-        if (-not $target.KeyFile) {
+        $keyFile = $target.KeyFile
+        if (-not $keyFile) {
             Add-CheckResult -Name 'Public key file exists' -Pass $false `
                 -Detail ("The account '" + $User + "' has no profile on this machine.") `
                 -Fix 'Log in once as that user, then run this script again.'
         }
-        elseif (-not (Test-Path $target.KeyFile)) {
-            Add-CheckResult -Name 'Public key file exists' -Pass $false `
-                -Detail ("Missing: " + $target.KeyFile) `
-                -Fix 'Run this script again with -PublicKeyFile.'
+        elseif (-not (Test-Path $keyFile)) {
+            if ($isElevated -or (Test-IsOwnProfilePath -Path $keyFile)) {
+                Add-CheckResult -Name 'Public key file exists' -Pass $false `
+                    -Detail ("Missing: " + $keyFile) `
+                    -Fix 'Run this script again with -PublicKeyFile.'
+            }
+            else {
+                # A normal window cannot tell "missing" from "no access" here.
+                Add-CheckResult -Name 'Public key file exists' -Skip -Detail $adminOnly
+                Add-CheckResult -Name 'Public key file holds a valid key' -Skip -Detail $adminOnly
+                if ($PublicKeyFile) {
+                    Add-CheckResult -Name 'Your key is in the key file' -Skip -Detail $adminOnly
+                }
+                Add-CheckResult -Name 'Public key file has no byte order mark' -Skip -Detail $adminOnly
+                Add-CheckResult -Name 'Key file permissions are safe' -Skip -Detail $adminOnly
+            }
         }
         else {
-            Add-CheckResult -Name 'Public key file exists' -Pass $true -Detail $target.KeyFile
+            Add-CheckResult -Name 'Public key file exists' -Pass $true -Detail $keyFile
 
-            $installed = @(Get-PublicKeys -Path $target.KeyFile)
-            Add-CheckResult -Name 'Public key file holds a valid key' `
-                -Pass ($installed.Count -gt 0) `
-                -Detail ("Keys in the file: " + $installed.Count + ".") `
-                -Fix 'Run this script again with -PublicKeyFile.'
-
-            if ($PublicKeyFile -and (Test-Path $PublicKeyFile)) {
-                $wanted = @(Get-PublicKeys -Path $PublicKeyFile)
-                if ($wanted.Count -eq 0) {
-                    Add-CheckResult -Name 'Your key is in the key file' -Pass $false `
-                        -Detail ("No public key found in " + $PublicKeyFile + ".") `
-                        -Fix 'Use the .pub file, not the private key.'
-                }
-                else {
-                    $missing = @($wanted | Where-Object { $installed -notcontains $_ })
-                    Add-CheckResult -Name 'Your key is in the key file' `
-                        -Pass ($missing.Count -eq 0) `
-                        -Detail ("Keys missing from the key file: " + $missing.Count + ".") `
-                        -Fix 'Run this script again with -PublicKeyFile.'
-                }
+            $bytes = $null
+            try {
+                $bytes = [System.IO.File]::ReadAllBytes($keyFile)
+            }
+            catch {
+                $bytes = $null
             }
 
-            $bytes = [System.IO.File]::ReadAllBytes($target.KeyFile)
-            $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-            Add-CheckResult -Name 'Public key file has no byte order mark' `
-                -Pass (-not $hasBom) `
-                -Detail $(if ($hasBom) { 'A hidden marker starts the file, so sshd cannot read the first key.' } else { 'Encoding: plain ASCII.' }) `
-                -Fix ("Set-Content -Path `"" + $target.KeyFile + "`" -Value (Get-Content `"" + $target.KeyFile + "`") -Encoding ascii")
-
-            $allowedSids = $(if ($target.IsAdmin) { @('S-1-5-32-544', 'S-1-5-18') } else { @($target.Sid, 'S-1-5-18', 'S-1-5-32-544') })
-            $aclResult = Test-KeyFileAcl -Path $target.KeyFile -UserSid $target.Sid -AllowedSids $allowedSids
-            $aclDetail = "Owner: " + $aclResult.Owner + "."
-            if ($aclResult.Bad.Count -gt 0) {
-                $aclDetail = $aclDetail + " Accounts that can write: " + ($aclResult.Bad -join ', ') + "."
+            if ($null -eq $bytes) {
+                Add-CheckResult -Name 'Public key file holds a valid key' -Skip -Detail $adminOnly
+                if ($PublicKeyFile) {
+                    Add-CheckResult -Name 'Your key is in the key file' -Skip -Detail $adminOnly
+                }
+                Add-CheckResult -Name 'Public key file has no byte order mark' -Skip -Detail $adminOnly
             }
-            Add-CheckResult -Name 'Key file permissions are safe' `
-                -Pass $aclResult.Pass -Detail $aclDetail -Fix $aclResult.Fix
+            else {
+                $installed = @(Get-PublicKeys -Path $keyFile)
+                Add-CheckResult -Name 'Public key file holds a valid key' `
+                    -Pass ($installed.Count -gt 0) `
+                    -Detail ("Keys in the file: " + $installed.Count + ".") `
+                    -Fix 'Run this script again with -PublicKeyFile.'
+
+                if ($PublicKeyFile -and (Test-Path $PublicKeyFile)) {
+                    $wanted = @(Get-PublicKeys -Path $PublicKeyFile)
+                    if ($wanted.Count -eq 0) {
+                        Add-CheckResult -Name 'Your key is in the key file' -Pass $false `
+                            -Detail ("No public key found in " + $PublicKeyFile + ".") `
+                            -Fix 'Use the .pub file, not the private key.'
+                    }
+                    else {
+                        $missing = @($wanted | Where-Object { $installed -notcontains $_ })
+                        Add-CheckResult -Name 'Your key is in the key file' `
+                            -Pass ($missing.Count -eq 0) `
+                            -Detail ("Keys missing from the key file: " + $missing.Count + ".") `
+                            -Fix 'Run this script again with -PublicKeyFile.'
+                    }
+                }
+
+                $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+                Add-CheckResult -Name 'Public key file has no byte order mark' `
+                    -Pass (-not $hasBom) `
+                    -Detail $(if ($hasBom) { 'A hidden marker starts the file, so sshd cannot read the first key.' } else { 'Encoding: plain ASCII.' }) `
+                    -Fix ("Set-Content -Path `"" + $keyFile + "`" -Value (Get-Content `"" + $keyFile + "`") -Encoding ascii")
+            }
+
+            try {
+                $allowedSids = $(if ($target.IsAdmin) { @('S-1-5-32-544', 'S-1-5-18') } else { @($target.Sid, 'S-1-5-18', 'S-1-5-32-544') })
+                $aclResult = Test-KeyFileAcl -Path $keyFile -UserSid $target.Sid -AllowedSids $allowedSids
+                $aclDetail = "Owner: " + $aclResult.Owner + "."
+                if ($aclResult.Bad.Count -gt 0) {
+                    $aclDetail = $aclDetail + " Accounts that can write: " + ($aclResult.Bad -join ', ') + "."
+                }
+                Add-CheckResult -Name 'Key file permissions are safe' `
+                    -Pass $aclResult.Pass -Detail $aclDetail -Fix $aclResult.Fix
+            }
+            catch {
+                Add-CheckResult -Name 'Key file permissions are safe' -Skip -Detail $adminOnly
+            }
         }
     }
 
@@ -538,12 +654,19 @@ function Invoke-SelfCheck {
         -Fix 'New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -PropertyType String -Force'
 
     Write-Host ""
-    if ($script:checkFailed -eq 0) {
+    if ($script:checkFailed -eq 0 -and $script:checkSkipped -eq 0) {
         Write-Host "Result: all checks passed." -ForegroundColor Green
+    }
+    elseif ($script:checkFailed -eq 0) {
+        Write-Host "Result: all checks passed that ran." -ForegroundColor Green
     }
     else {
         Write-Host ("Result: {0} check(s) FAILED." -f $script:checkFailed) -ForegroundColor Red
         Write-Host "Fix the FAIL lines, then run: .\setup-openssh.ps1 -SelfCheck"
+    }
+    if ($script:checkSkipped -gt 0) {
+        Write-Host ("{0} check(s) show SKIP. They need an elevated window." -f $script:checkSkipped) -ForegroundColor Yellow
+        Write-Host "Open PowerShell with 'Run as Administrator' and run the same command to check every part."
     }
     return $script:checkFailed
 }
