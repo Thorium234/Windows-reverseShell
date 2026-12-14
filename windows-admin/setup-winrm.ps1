@@ -10,7 +10,9 @@
 
     At the end the script runs a self-check. It prints PASS or FAIL for each
     part: the WinRM service, the listening port, the HTTPS listener, the
-    certificate and the firewall rule.
+    certificate and the firewall rule. A plain HTTP listener on port 5985
+    that is still open shows WARN, because this script leaves it open unless
+    you use -RemoveHttpListener.
 
     Use -SelfCheck to run only the checks. It changes nothing on the machine.
     It also runs in a normal PowerShell window. A check that needs
@@ -72,9 +74,17 @@ function Add-CheckResult {
         [string]$Detail,
         [string]$Fix,
         [switch]$Skip,
-        [switch]$NotRun
+        [switch]$NotRun,
+        [switch]$Warn
     )
 
+    if ($Warn) {
+        # A warning is not a failure. It does not change the exit code.
+        Write-Host ("  WARN  " + $Name) -ForegroundColor Yellow
+        if ($Detail) { Write-Host ("        " + $Detail) }
+        if ($Fix) { Write-Host ("        Fix: " + $Fix) }
+        return
+    }
     if ($Skip) {
         # NotRun: the check cannot run because an earlier check failed. This is
         # not a limit of the window, so do not count it as one.
@@ -156,11 +166,13 @@ function Invoke-SelfCheck {
     $listener = $null
     $thumbprint = ''
     $listenerError = $null
+    $allListeners = @()
     try {
-        $httpsListeners = @(Get-ChildItem -Path WSMan:\localhost\Listener -ErrorAction Stop |
-                Where-Object { ($_.Keys -join ';') -match 'Transport=HTTPS' })
+        $allListeners = @(Get-ChildItem -Path WSMan:\localhost\Listener -ErrorAction Stop)
+        $httpsListeners = @($allListeners | Where-Object { ($_.Keys -join ';') -match 'Transport=HTTPS' })
     }
     catch {
+        $allListeners = @()
         $httpsListeners = @()
         $listenerError = $_.Exception.Message
     }
@@ -200,6 +212,24 @@ function Invoke-SelfCheck {
             -Pass ([bool]$thumbprint) `
             -Detail ("Thumbprint: " + $thumbprint + ".") `
             -Fix 'Run this script again without -SelfCheck.'
+    }
+
+    # --- Plain HTTP listener ----------------------------------------------
+    # The setup leaves the HTTP listener open unless -RemoveHttpListener is used.
+    $httpPort = 5985
+    $httpListeners = @($allListeners | Where-Object { ($_.Keys -join ';') -match 'Transport=HTTP' })
+    $httpOnPort = @($httpListeners | Where-Object {
+            [string](Get-ListenerValue -Listener $_ -Key 'Port') -eq [string]$httpPort
+        })
+    $httpPortOpen = @(Get-NetTCPConnection -State Listen -LocalPort $httpPort -ErrorAction SilentlyContinue)
+    if ($httpOnPort.Count -gt 0 -or $httpPortOpen.Count -gt 0) {
+        Add-CheckResult -Name "Plain HTTP listener on port $httpPort is open" -Warn `
+            -Detail 'WinRM also accepts connections without encryption on this port.' `
+            -Fix '.\setup-winrm.ps1 -RemoveHttpListener'
+    }
+    else {
+        Add-CheckResult -Name "Plain HTTP listener on port $httpPort is closed" -Pass $true `
+            -Detail 'No plain HTTP listener, and nothing listens on this port.'
     }
 
     # --- Certificate ------------------------------------------------------
