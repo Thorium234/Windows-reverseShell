@@ -114,9 +114,12 @@ It prints `PASS`, `FAIL` or `SKIP` for each part:
 - the certificate: in the local machine store, not expired, name matches the
   host name
 - the firewall rule: enabled, inbound, allow, TCP, correct port
+- a plain HTTP listener on port 5985: shows `WARN` when it is still open
 
 Every FAIL line gives the command or the step that fixes it. A SKIP line is
-not a failure. The exit code is 1 when a check fails.
+not a failure. A `WARN` line is not a failure either. The setup leaves the
+plain HTTP listener open unless you use `-RemoveHttpListener`. The exit code
+is 1 when a check fails.
 
 Copy that `.cer` file to the client and import it into **Trusted Root
 Certification Authorities**. Without this step, use `-TrustCert` in the client
