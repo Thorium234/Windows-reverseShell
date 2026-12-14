@@ -92,6 +92,31 @@ The script does these steps:
 3. Opens the firewall port 5986.
 4. Saves the certificate to `%USERPROFILE%\winrm-<hostname>.cer`.
 5. Removes the plain HTTP listener (only with `-RemoveHttpListener`).
+6. Runs the self-check and prints `PASS`, `FAIL` or `SKIP` for each part.
+
+#### Check the WinRM setup
+
+Run one command to see what is wrong:
+
+```powershell
+.\setup-winrm.ps1 -SelfCheck
+```
+
+It changes nothing. You do not need to run it as Administrator. A check that
+needs administrator rights shows `SKIP` with a short message. Run the same
+command in an elevated window to see those parts.
+
+It prints `PASS`, `FAIL` or `SKIP` for each part:
+
+- the `WinRM` service: running, starts automatically
+- a program listens on TCP port 5986
+- the HTTPS listener: exists, enabled, port, certificate thumbprint
+- the certificate: in the local machine store, not expired, name matches the
+  host name
+- the firewall rule: enabled, inbound, allow, TCP, correct port
+
+Every FAIL line gives the command or the step that fixes it. A SKIP line is
+not a failure. The exit code is 1 when a check fails.
 
 Copy that `.cer` file to the client and import it into **Trusted Root
 Certification Authorities**. Without this step, use `-TrustCert` in the client
