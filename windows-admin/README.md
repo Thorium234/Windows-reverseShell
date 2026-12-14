@@ -128,6 +128,21 @@ Copy that `.cer` file to the client and import it into **Trusted Root
 Certification Authorities**. Without this step, use `-TrustCert` in the client
 script.
 
+#### Undo the WinRM setup
+
+```powershell
+.\remove-winrm.ps1
+```
+
+The script removes the HTTPS listener, the certificate of that listener and the
+firewall rule `WinRM-HTTPS-In-TCP`. It stops the WinRM service and sets the
+start type to `Manual`, the default on Windows 10 and Windows 11. On Windows
+Server the default is `Automatic (Delayed Start)`.
+
+The script shows the changes first and asks before it changes anything. Type
+`yes` to continue. Any other answer changes nothing. The `.cer` file in your
+profile stays on the machine.
+
 ## 2. Connect from a client
 
 ### Linux or macOS, OpenSSH
