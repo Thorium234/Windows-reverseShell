@@ -9,6 +9,9 @@ Two ways to get a remote shell on a Windows machine that you own:
 
 Start with OpenSSH. It is smaller, and it works from Linux, macOS and Windows.
 
+To try both self-checks on your machine, follow [TEST-PLAN.md](TEST-PLAN.md).
+It lists the output that you must see for every line.
+
 ## 1. Set up the server
 
 Copy the `setup-*.ps1` file that you want to the Windows machine. Open
