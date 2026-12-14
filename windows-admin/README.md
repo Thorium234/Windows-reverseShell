@@ -36,7 +36,7 @@ The script does these steps:
    It then sets the file permissions that sshd requires.
 5. Turns off password login (only with `-DisablePasswordAuth`).
 6. Sets PowerShell as the default shell.
-7. Runs the self-check and prints `PASS` or `FAIL` for each part.
+7. Runs the self-check and prints `PASS`, `FAIL` or `SKIP` for each part.
 
 ### Check the setup
 
@@ -46,7 +46,11 @@ Run one command to see what is wrong:
 .\setup-openssh.ps1 -SelfCheck
 ```
 
-It changes nothing. It prints `PASS` or `FAIL` for each part:
+It changes nothing. You do not need to run it as Administrator. A check that
+needs administrator rights shows `SKIP` with a short message. Run the same
+command in an elevated window to see those parts.
+
+It prints `PASS`, `FAIL` or `SKIP` for each part:
 
 - the OpenSSH Server feature
 - the `sshd` service: running, starts automatically
@@ -59,8 +63,9 @@ It changes nothing. It prints `PASS` or `FAIL` for each part:
 - the key file permissions: the owner and the accounts that can write
 - the default shell
 
-Every FAIL line gives the command or the step that fixes it. The exit code
-is 1 when a check fails, so another script can stop on it.
+Every FAIL line gives the command or the step that fixes it. A SKIP line is
+not a failure. The exit code is 1 when a check fails, so another script can
+stop on it. A normal window still returns 0 when every check that ran passed.
 
 To use a different port, or to add the key for another account:
 
